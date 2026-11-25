@@ -4,6 +4,17 @@
   "private": true,
   "type": "module",
   "description": "Ordered model failover for DeepSeek Harness with direct Codex account rotation and a settings UI",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/callmesoul/dsh-model-failover.git"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "failover",
+    "model-router"
+  ],
   "scripts": {
     "test": "node ./test/integration.mjs && node ./test/client.mjs"
   },
