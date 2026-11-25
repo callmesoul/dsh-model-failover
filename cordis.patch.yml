@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-model-failover
+      name: '@local/dsh-model-failover'
+      config: {}

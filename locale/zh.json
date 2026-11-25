@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "模型自动降级",
+    "description": "在设置里自定义模型顺序；额度耗尽时先轮换 Codex 账号，再按顺序自动切换模型。",
+    "detail": "README.md"
+  }
+}

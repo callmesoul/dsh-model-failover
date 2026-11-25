@@ -1,0 +1,41 @@
+{
+  "name": "@local/dsh-model-failover",
+  "version": "0.2.2",
+  "private": true,
+  "type": "module",
+  "description": "Ordered model failover for DeepSeek Harness with direct Codex account rotation and a settings UI",
+  "scripts": {
+    "test": "node ./test/integration.mjs && node ./test/client.mjs"
+  },
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icons/icon.png"
+  },
+  "files": [
+    "lib",
+    "locale",
+    "icons",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/schemastery": "*"
+  }
+}

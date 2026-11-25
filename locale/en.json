@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Model Failover",
+    "description": "Edit the model order in Settings; rotate Codex accounts first, then switch models in that order when quota is exhausted.",
+    "detail": "README.md"
+  }
+}
