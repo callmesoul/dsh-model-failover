@@ -564,6 +564,358 @@ async function testTransientServerErrorKeepsModelAndDoesNotRotate(plugin) {
   assert.equal(chunks.at(-1)?.reason?.failure?.code, 'SERVER')
 }
 
+async function testNodeScopedAttachmentFailureSkipsBrokenAdapter(plugin) {
+  // Reported bug: a session already carrying images falls back to qurwork, whose
+  // outdated adapter builds an image request target DSH rejects with
+  // INVALID_ATTACHMENT_REF before any network call. That error is not a spent
+  // account (and not something a retry can fix), so the chain must move on to
+  // qwenwork instead of dying on qurwork.
+  const credentials = makeCredentials()
+  const calls = []
+  async function* adapter(options) {
+    calls.push(`${options.provider}/${options.model}`)
+    if (options.provider === 'qurwork') {
+      yield finishError('INVALID_ATTACHMENT_REF', 'Image request maxImageBytes must be a positive integer.')
+      return
+    }
+    yield finishError('QUOTA', 'quota exhausted')
+  }
+
+  const { ctx, handlers } = makeContext(adapter, credentials)
+  await plugin.apply(ctx, {
+    chain: [
+      { provider: 'trae', model: 'DeepSeek-V4-Pro-Official' },
+      { provider: 'qurwork', model: 'deepseek-flash' },
+    ],
+    notify: false,
+    transientRetryDelayMs: 0,
+  })
+
+  let selection = { provider: 'trae', model: 'DeepSeek-V4-Pro-Official' }
+  handlers.get('agent/created')({
+    agent: {
+      session: { id: 'session-1' },
+      model: { current: () => selection, select: (next) => { selection = next } },
+    },
+  })
+
+  // trae is treated as a spent account and advances to qurwork; qurwork then
+  // fails with a node-scoped code. qurwork is the last node, so its failure must
+  // surface unchanged — and qurwork must be tried exactly once (no retries).
+  const chunks = await collect(ctx.llm.stream({
+    provider: 'trae',
+    model: 'DeepSeek-V4-Pro-Official',
+    sessionId: 'session-1',
+  }))
+  assert.deepEqual(calls, ['trae/DeepSeek-V4-Pro-Official', 'qurwork/deepseek-flash'])
+  assert.equal(chunks.at(-1)?.reason?.failure?.code, 'INVALID_ATTACHMENT_REF')
+}
+
+async function testNodeScopedFailureSkipsToNextModel(plugin) {
+  // Same defect, but qurwork sits in the middle of the chain: the next node must
+  // answer successfully without burning accounts or retrying the broken node.
+  const credentials = makeCredentials()
+  const calls = []
+  async function* adapter(options) {
+    calls.push(`${options.provider}/${options.model}`)
+    if (options.provider === 'qurwork') {
+      yield finishError('INVALID_ATTACHMENT_REF', 'Image request maxImageBytes must be a positive integer.')
+      return
+    }
+    yield { type: 'text-delta', index: 0, text: 'OK' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+
+  const { ctx, handlers } = makeContext(adapter, credentials)
+  await plugin.apply(ctx, {
+    chain: [
+      { provider: 'qurwork', model: 'deepseek-flash' },
+      { provider: 'qwenwork', model: 'deepseek-flash' },
+    ],
+    notify: false,
+    transientRetryDelayMs: 0,
+  })
+
+  let selection = { provider: 'qurwork', model: 'deepseek-flash' }
+  handlers.get('agent/created')({
+    agent: {
+      session: { id: 'session-1' },
+      model: { current: () => selection, select: (next) => { selection = next } },
+    },
+  })
+
+  const chunks = await collect(ctx.llm.stream({
+    provider: 'qurwork',
+    model: 'deepseek-flash',
+    sessionId: 'session-1',
+  }))
+  assert.deepEqual(calls, ['qurwork/deepseek-flash', 'qwenwork/deepseek-flash'])
+  assert.deepEqual(selection, { provider: 'qwenwork', model: 'deepseek-flash' })
+  assert.equal(chunks.find((chunk) => chunk.type === 'text-delta')?.text, 'OK')
+  assert.equal(chunks.at(-1)?.reason?.kind, 'stop')
+}
+
+async function testNodeScopedFailureDoesNotSpendCodexAccounts(plugin) {
+  // A node-scoped failure on the Codex node is the node's problem, not the
+  // account's: account B must not be burned for it, so the chain moves straight
+  // to the next model with account A still active.
+  const credentials = makeCredentials()
+  const calls = []
+  async function* adapter(options) {
+    calls.push(`${options.provider}/${options.model}`)
+    if (options.provider === 'openai-codex') {
+      throw Object.assign(new Error('Image request maxImageBytes must be a positive integer.'), { code: 'INVALID_ATTACHMENT_REF' })
+    }
+    yield { type: 'text-delta', index: 0, text: 'OK' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+
+  const { ctx } = makeContext(adapter, credentials)
+  await plugin.apply(ctx, {
+    chain: [
+      { provider: 'openai-codex', model: 'gpt-test' },
+      { provider: 'next-provider', model: 'next-model' },
+    ],
+    notify: false,
+    transientRetryDelayMs: 0,
+  })
+
+  const chunks = await collect(ctx.llm.stream({ provider: 'openai-codex', model: 'gpt-test' }))
+  assert.deepEqual(calls, ['openai-codex/gpt-test', 'next-provider/next-model'])
+  assert.equal(credentials.snapshot().payload.activeId, 'A')
+  assert.equal(chunks.find((chunk) => chunk.type === 'text-delta')?.text, 'OK')
+  assert.equal(chunks.at(-1)?.reason?.kind, 'stop')
+}
+
+async function testNonSeamlessNodeScopedFailureSelectsNextModel(plugin) {
+  // Non-seamless mode leaves llm/stream alone and only records the next node on
+  // agent/request-error. A node-scoped failure recorded by the host must also
+  // move the selection forward, not just account-scoped ones.
+  const credentials = makeCredentials()
+  const { ctx, handlers } = makeContext(async function* () {}, credentials)
+  await plugin.apply(ctx, {
+    chain: [
+      { provider: 'qurwork', model: 'deepseek-flash' },
+      { provider: 'qwenwork', model: 'deepseek-flash' },
+    ],
+    seamless: false,
+    notify: false,
+  })
+
+  let selection = { provider: 'qurwork', model: 'deepseek-flash' }
+  const agent = {
+    session: { id: 'session-1' },
+    model: { current: () => selection, select: (next) => { selection = next } },
+  }
+  let nextCalled = false
+  await handlers.get('agent/request-error')({
+    agent,
+    provider: 'qurwork',
+    failure: { code: 'INVALID_ATTACHMENT_REF', message: 'Image request maxImageBytes must be a positive integer.' },
+  }, () => {
+    nextCalled = true
+  })
+  assert.equal(nextCalled, true)
+  assert.deepEqual(selection, { provider: 'qwenwork', model: 'deepseek-flash' })
+
+  // A transient failure must not move the selection in non-seamless mode.
+  await handlers.get('agent/request-error')({
+    agent,
+    provider: 'qwenwork',
+    failure: { code: 'SERVER', message: 'server failure' },
+  }, () => {})
+  assert.deepEqual(selection, { provider: 'qwenwork', model: 'deepseek-flash' })
+}
+
+async function testSessionModelOutsideChainStillFailsOver(plugin) {
+  // A session may keep an older model after the settings chain changes. The
+  // session's actual request must still rotate its accounts and reach the
+  // configured backups instead of being ignored just because its id is absent.
+  const credentials = makeCredentials()
+  const calls = []
+  const codexEfforts = []
+  async function* adapter(options) {
+    if (options.provider === 'openai-codex') {
+      const active = credentials.snapshot().payload.activeId
+      calls.push(`${options.model}:${active}`)
+      codexEfforts.push(options.reasoningEffort)
+      // The real subscription quota exhaustion arrives as an opaque terminal
+      // PI_AI_ERROR, not a friendly QUOTA code.
+      yield finishError('PI_AI_ERROR', 'subscription quota exhausted')
+      return
+    }
+    calls.push(`${options.provider}/${options.model}`)
+    yield { type: 'text-delta', index: 0, text: 'OK' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+
+  const { ctx, handlers } = makeContext(adapter, credentials)
+  await plugin.apply(ctx, {
+    chain: [
+      { provider: 'openai-codex', model: 'gpt-6.2-sol' },
+      { provider: 'reserve', model: 'backup-model' },
+    ],
+    seamless: true,
+    codexAccountRotation: true,
+    notify: false,
+  })
+
+  let selection = { provider: 'openai-codex', model: 'gpt-6.1-sol', reasoningEffort: 'high' }
+  handlers.get('agent/created')({
+    agent: {
+      session: { id: 'session-1' },
+      model: { current: () => selection, select: (next) => { selection = next } },
+    },
+  })
+
+  const chunks = await collect(ctx.llm.stream({
+    provider: 'openai-codex',
+    model: 'gpt-6.1-sol',
+    reasoningEffort: 'high',
+    sessionId: 'session-1',
+  }))
+
+  assert.deepEqual(calls, [
+    'gpt-6.1-sol:A',
+    'gpt-6.1-sol:B',
+    'gpt-6.1-sol:C',
+    'gpt-6.2-sol:C',
+    'reserve/backup-model',
+  ])
+  // Retrying the implicit head after account rotation is the same request, so
+  // its reasoning effort must not be dropped just because it is not a chain row.
+  assert.deepEqual(codexEfforts, ['high', 'high', 'high', undefined])
+  assert.equal(credentials.snapshot().payload.activeId, 'C')
+  assert.deepEqual(selection, { provider: 'reserve', model: 'backup-model' })
+  assert.equal(chunks.find((chunk) => chunk.type === 'text-delta')?.text, 'OK')
+  assert.equal(chunks.at(-1)?.reason?.kind, 'stop')
+}
+
+async function testOutsideNonCodexModelWalksConfiguredChain(plugin) {
+  const credentials = makeCredentials()
+  const calls = []
+  async function* adapter(options) {
+    calls.push(`${options.provider}/${options.model}`)
+    if (options.provider !== 'third-provider') {
+      yield finishError('QUOTA', 'quota exhausted')
+      return
+    }
+    yield { type: 'text-delta', index: 0, text: 'OK' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+
+  const { ctx, handlers } = makeContext(adapter, credentials)
+  await plugin.apply(ctx, {
+    chain: [
+      { provider: 'second-provider', model: 'first-fallback' },
+      { provider: 'third-provider', model: 'second-fallback', reasoningEffort: 'low' },
+    ],
+    notify: false,
+  })
+
+  let selection = { provider: 'first-provider', model: 'session-pinned-model' }
+  handlers.get('agent/created')({
+    agent: {
+      session: { id: 'session-2' },
+      model: { current: () => selection, select: (next) => { selection = next } },
+    },
+  })
+
+  const chunks = await collect(ctx.llm.stream({
+    provider: 'first-provider',
+    model: 'session-pinned-model',
+    sessionId: 'session-2',
+  }))
+
+  assert.deepEqual(calls, [
+    'first-provider/session-pinned-model',
+    'second-provider/first-fallback',
+    'third-provider/second-fallback',
+  ])
+  assert.deepEqual(selection, { provider: 'third-provider', model: 'second-fallback' })
+  assert.equal(credentials.snapshot().payload.activeId, 'A')
+  assert.equal(chunks.find((chunk) => chunk.type === 'text-delta')?.text, 'OK')
+}
+
+async function testListedModelKeepsItsPositionInsteadOfRestarting(plugin) {
+  const credentials = makeCredentials()
+  const calls = []
+  async function* adapter(options) {
+    calls.push(`${options.provider}/${options.model}`)
+    if (options.provider !== 'third-provider') {
+      yield finishError('QUOTA', 'quota exhausted')
+      return
+    }
+    yield { type: 'text-delta', index: 0, text: 'OK' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+
+  const { ctx, handlers } = makeContext(adapter, credentials)
+  await plugin.apply(ctx, {
+    chain: [
+      { provider: 'first-provider', model: 'healthy-but-earlier' },
+      { provider: 'second-provider', model: 'current-model' },
+      { provider: 'third-provider', model: 'after-current' },
+    ],
+    notify: false,
+  })
+
+  let selection = { provider: 'second-provider', model: 'current-model' }
+  handlers.get('agent/created')({
+    agent: {
+      session: { id: 'session-3' },
+      model: { current: () => selection, select: (next) => { selection = next } },
+    },
+  })
+
+  await collect(ctx.llm.stream({
+    provider: 'second-provider',
+    model: 'current-model',
+    sessionId: 'session-3',
+  }))
+
+  assert.deepEqual(calls, ['second-provider/current-model', 'third-provider/after-current'])
+  assert.deepEqual(selection, { provider: 'third-provider', model: 'after-current' })
+}
+
+async function testNonSeamlessOutsideModelSelectsFirstFallback(plugin) {
+  const credentials = makeCredentials()
+  const { ctx, handlers } = makeContext(async function* () {}, credentials)
+  await plugin.apply(ctx, {
+    chain: [
+      { provider: 'second-provider', model: 'first-fallback' },
+      { provider: 'third-provider', model: 'second-fallback' },
+    ],
+    seamless: false,
+    notify: false,
+  })
+
+  let selection = { provider: 'first-provider', model: 'session-pinned-model' }
+  const agent = {
+    session: { id: 'session-4' },
+    model: { current: () => selection, select: (next) => { selection = next } },
+  }
+  let nextCalled = false
+  await handlers.get('agent/request-error')({
+    agent,
+    provider: 'first-provider',
+    failure: { code: 'PI_AI_ERROR', message: 'subscription quota exhausted' },
+  }, () => {
+    nextCalled = true
+  })
+  assert.equal(nextCalled, true)
+  assert.deepEqual(selection, { provider: 'second-provider', model: 'first-fallback' })
+
+  // A transient failure still leaves the session on its current model.
+  selection = { provider: 'first-provider', model: 'session-pinned-model' }
+  await handlers.get('agent/request-error')({
+    agent,
+    provider: 'first-provider',
+    failure: { code: 'SERVER', message: 'server failure' },
+  }, () => {})
+  assert.deepEqual(selection, { provider: 'first-provider', model: 'session-pinned-model' })
+}
+
 try {
   const plugin = await loadPlugin()
   const defaults = plugin.Config({})
@@ -593,7 +945,15 @@ try {
   await testTransientFailureRetriesWithoutBurningAccounts(plugin)
   await testOpaqueSendingFailureDoesNotAdvanceChain(plugin)
   await testTransientServerErrorKeepsModelAndDoesNotRotate(plugin)
-  console.log('PASS: Codex A→B→C→next model, concurrent switch/refresh safety, schema fail-closed, error propagation, opaque provider error after reasoning, transient failures do not burn accounts')
+  await testNodeScopedAttachmentFailureSkipsBrokenAdapter(plugin)
+  await testNodeScopedFailureSkipsToNextModel(plugin)
+  await testNodeScopedFailureDoesNotSpendCodexAccounts(plugin)
+  await testNonSeamlessNodeScopedFailureSelectsNextModel(plugin)
+  await testSessionModelOutsideChainStillFailsOver(plugin)
+  await testOutsideNonCodexModelWalksConfiguredChain(plugin)
+  await testListedModelKeepsItsPositionInsteadOfRestarting(plugin)
+  await testNonSeamlessOutsideModelSelectsFirstFallback(plugin)
+  console.log('PASS: Codex A→B→C→next model, concurrent switch/refresh safety, schema fail-closed, error propagation, opaque provider error after reasoning, transient failures do not burn accounts, node-scoped failures skip to next model, session models outside the configured chain still fail over')
 } finally {
   await rm(tempDir, { recursive: true, force: true })
 }

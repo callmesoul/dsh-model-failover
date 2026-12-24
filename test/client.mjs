@@ -18,6 +18,7 @@ import { dirname, join } from 'node:path'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const CLIENT_PATH = join(here, '..', 'lib', 'client.js')
+const PACKAGE_PATH = join(here, '..', 'package.json')
 
 /**
  * Just enough React to render every component in the bundle exactly once.
@@ -199,6 +200,11 @@ async function main() {
   })
   assert.deepEqual(Object.keys(plugin).sort(), ['apply', 'inject'])
   assert.deepEqual(plugin.inject, ['slots', 'locale'])
+  const manifest = JSON.parse(await readFile(PACKAGE_PATH, 'utf8'))
+  assert.ok(
+    manifest.dsh?.client?.inject?.includes('@deepseek-ai/dsh-api-remotes'),
+    'the plugin must declare the remote bridge dependency so remote.session.modelCatalog is available',
+  )
 
   // Fully wired deployment: the settings page and its icon must both register.
   const ctx = fakeContext({ withForms: true })
@@ -233,6 +239,193 @@ async function main() {
   assert.equal(rows.length, 1, 'one configured model must render as one row')
   assert.ok(text.includes('openai-codex'), 'the configured provider must be visible')
   assert.equal(nodesWithClass(page, 'mf-empty').length, 0, 'the empty state must not show for a configured chain')
+
+  // The provider/model/effort fields must render as dropdowns (with a custom
+  // escape hatch), not free-text inputs, even when the catalog has no data.
+  function nodesWithTag(tree, tag) {
+    if (tree === null || tree === undefined || typeof tree === 'string') return []
+    if (Array.isArray(tree)) return tree.flatMap((entry) => nodesWithTag(entry, tag))
+    const own = tree.tag === tag ? [tree] : []
+    return [...own, ...tree.children.flatMap((entry) => nodesWithTag(entry, tag))]
+  }
+  const selects = nodesWithTag(page, 'select')
+  assert.ok(selects.length >= 3, 'provider, model and effort must each render a <select> dropdown')
+  assert.ok(text.includes(injected.t('custom')), 'each dropdown must offer the custom-entry escape hatch')
+  const customOptions = selects.flatMap((node) => node.children).filter(
+    (child) => child && child.props?.value === '__custom__',
+  )
+  assert.ok(customOptions.length >= 3, 'every dropdown must include a "Custom…" option')
+
+  // Token Harbor is a profile-defined provider, so the Host catalog does not
+  // return it. It must still appear in the provider dropdown and its models
+  // must be selectable — both from the built-in fallback and when an existing
+  // chain row stores the display name rather than the provider id.
+  const allOptions = selects.flatMap((node) => node.children).filter((child) => child && child.props?.value)
+  const optionValues = allOptions.map((child) => child.props.value)
+  assert.ok(optionValues.includes('token-harbor'), 'Token Harbor provider must be offered even without a catalog entry')
+  assert.ok(optionValues.includes('token-harbor-2'), 'the second Token Harbor account must also be offered')
+  assert.ok(text.includes('Token Harbor'), 'Token Harbor must be visible by name in the provider dropdown')
+
+  // The built-in Codex list must stay complete even when the Host catalog
+  // hides models (e.g. gpt-6.2-sol is in `disabledModels`). mergeGroups unions
+  // fallback models into a catalog group instead of dropping the whole group.
+  for (const model of [
+    'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol',
+    'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol',
+    'gpt-5.6-terra', 'gpt-5.6-luna',
+  ]) {
+    assert.ok(optionValues.includes(model), `Codex model "${model}" must be offered in the dropdown`)
+  }
+  assert.ok(optionValues.includes('ultra'), 'Codex models must offer the ultra reasoning effort')
+  assert.ok(optionValues.includes('xhigh'), 'Codex models must offer the xhigh reasoning effort')
+
+  // Model options are scoped to the selected provider, so check them on rows
+  // that actually select Token Harbor — both by provider id and by the display
+  // name that existing failover chains store.
+  for (const provider of ['token-harbor', 'Token Harbor']) {
+    const thState = {
+      status: 'ready',
+      value: { chain: [{ provider, model: 'deepseek-v4.1-flash:free' }] },
+      revision: 7,
+      writable: true,
+    }
+    const thCtx = fakeContext({ withForms: true, snapshot: thState })
+    plugin.apply(thCtx)
+    const thEntry = thCtx.slots.registrations.find((candidate) => candidate.spec.name === 'settings.section')
+    const thPage = render(fakeReact.createElement(thEntry.component, thEntry.spec.inject()))
+    const thSelects = nodesWithTag(thPage, 'select')
+    const thOptionValues = thSelects.flatMap((node) => node.children)
+      .filter((child) => child && child.props?.value)
+      .map((child) => child.props.value)
+    assert.ok(
+      thOptionValues.includes('deepseek-v4.1-flash:free'),
+      `Token Harbor models must resolve when the row uses provider "${provider}"`,
+    )
+    assert.ok(
+      thOptionValues.includes('mimo-v2.6-flash:free'),
+      `all Token Harbor models must resolve when the row uses "${provider}"`,
+    )
+    for (const dispose of thCtx.effects) dispose()
+  }
+
+  // QuWork is a plugin-defined provider (id `qurwork`, note the spelling).
+  // It must be offered in the provider dropdown with all 12 of its models,
+  // and its adjustable reasoning families must expose off/low/high/max.
+  assert.ok(optionValues.includes('qurwork'), 'QuWork provider must be offered even without a catalog entry')
+  assert.ok(text.includes('QuWork'), 'QuWork must be visible by name in the provider dropdown')
+  const qwState = {
+    status: 'ready',
+    value: { chain: [{ provider: 'qurwork', model: 'deepseek-flash', reasoningEffort: 'off' }] },
+    revision: 9,
+    writable: true,
+  }
+  const qwCtx = fakeContext({ withForms: true, snapshot: qwState })
+  plugin.apply(qwCtx)
+  const qwEntry = qwCtx.slots.registrations.find((candidate) => candidate.spec.name === 'settings.section')
+  const qwPage = render(fakeReact.createElement(qwEntry.component, qwEntry.spec.inject()))
+  const qwSelects = nodesWithTag(qwPage, 'select')
+  const qwOptionValues = qwSelects.flatMap((node) => node.children)
+    .filter((child) => child && child.props?.value)
+    .map((child) => child.props.value)
+  for (const model of [
+    'deepseek-flash', 'deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.3-flash', 'glm-5.2',
+    'kimi-k2.7-code', 'kimi-k3', 'qwen3.8-max', 'qwen3.8-flash', 'qwen3.7-plus',
+    'MiniMax-M2.5', 'Doubao-Seed-2.0-Code',
+  ]) {
+    assert.ok(qwOptionValues.includes(model), `QuWork model "${model}" must be offered in the dropdown`)
+  }
+  assert.ok(qwOptionValues.includes('off'), 'QuWork adjustable families must offer reasoning effort off')
+  assert.ok(qwOptionValues.includes('max'), 'QuWork adjustable families must offer reasoning effort max')
+  for (const dispose of qwCtx.effects) dispose()
+
+  // dsh-qwenwork-connect registers `qwenwork` (CN) and `qwenwork-intl` (global).
+  // Its chat-modes-v2 catalog is dynamic and the profile hides most CN models,
+  // so both providers and their full model lists must come from the fallback.
+  assert.ok(optionValues.includes('qwenwork'), 'QwenWork CN provider must be offered')
+  assert.ok(optionValues.includes('qwenwork-intl'), 'QwenWork Global provider must be offered')
+  assert.ok(text.includes('QwenWork Global'), 'QwenWork Global must be visible by name')
+  const qwenModels = [
+    'flash', 'pro', 'qwen4-max', 'qwen3.8-max-preview', 'qwen3.8-flash',
+    'minimax-m4', 'step-5', 'glm-5.4', 'ling-3.1-flash', 'deepseek-flash',
+    'deepseek-v4-pro', 'glm-5.3', 'glm-5.3-flash', 'kimi-k3.1-pro',
+    'minimax-m3.1-flash',
+  ]
+  for (const provider of ['qwenwork', 'qwenwork-intl', 'QwenWork']) {
+    const qwenState = {
+      status: 'ready',
+      value: { chain: [{ provider, model: 'deepseek-flash' }] },
+      revision: 11,
+      writable: true,
+    }
+    const qwenCtx = fakeContext({ withForms: true, snapshot: qwenState })
+    plugin.apply(qwenCtx)
+    const qwenEntry = qwenCtx.slots.registrations.find((candidate) => candidate.spec.name === 'settings.section')
+    const qwenPage = render(fakeReact.createElement(qwenEntry.component, qwenEntry.spec.inject()))
+    const values = nodesWithTag(qwenPage, 'select').flatMap((node) => node.children)
+      .filter((child) => child && child.props?.value)
+      .map((child) => child.props.value)
+    for (const model of qwenModels) {
+      assert.ok(values.includes(model), `QwenWork model "${model}" must be offered for provider "${provider}"`)
+    }
+    assert.ok(values.includes('max'), `QwenWork efforts must include max for provider "${provider}"`)
+    for (const dispose of qwenCtx.effects) dispose()
+  }
+  // Effort options follow the selected model: qwen3.8-flash maps its thinking
+  // levels to low/medium/xhigh rather than the low/high/max used above.
+  const qwenEffortState = {
+    status: 'ready',
+    value: { chain: [{ provider: 'qwenwork', model: 'qwen3.8-flash' }] },
+    revision: 12,
+    writable: true,
+  }
+  const qwenEffortCtx = fakeContext({ withForms: true, snapshot: qwenEffortState })
+  plugin.apply(qwenEffortCtx)
+  const qwenEffortEntry = qwenEffortCtx.slots.registrations.find((candidate) => candidate.spec.name === 'settings.section')
+  const qwenEffortPage = render(fakeReact.createElement(qwenEffortEntry.component, qwenEffortEntry.spec.inject()))
+  const effortValues = nodesWithTag(qwenEffortPage, 'select').flatMap((node) => node.children)
+    .filter((child) => child && child.props?.value)
+    .map((child) => child.props.value)
+  assert.ok(effortValues.includes('xhigh'), 'qwen3.8-flash must offer the xhigh effort')
+  for (const dispose of qwenEffortCtx.effects) dispose()
+
+  // dsh-connect-workbuddy also registers `workbuddy-global` (international,
+  // display name "WorkBuddy Global"). The Host catalog only lists that
+  // region's route once it is logged in, so the provider and its full global
+  // model roster must come from the built-in fallback.
+  assert.ok(optionValues.includes('workbuddy-global'), 'WorkBuddy Global provider must be offered')
+  assert.ok(text.includes('WorkBuddy Global'), 'WorkBuddy Global must be visible by name')
+  const workbuddyGlobalModels = [
+    'fast-model', 'balanced-model', 'primary-model', 'hy4-preview', 'hy3',
+    'deepseek-v4.1-flash', 'deepseek-v4.1-flash-sg', 'gpt-6-astra',
+    'gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra',
+    'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4', 'grok-4.7', 'gemini-3.8-flash',
+    'glm-5.3-flash', 'glm-5.3', 'glm-5.2', 'minimax-m3.1-flash',
+    'kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'kimi-k3', 'max-model',
+    'hy4std', 'hy4.1-flash', 'hy4.1-flash-paid', 'kimi-k3.2-flash',
+    'kimi-k3.2-flash-paid', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol',
+    'gpt-6.1-terra', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-helium',
+    'gemini-4-hydrogen', 'gemini-4-argon', 'glm-5.4', 'minimax-m4',
+    'qwen4-max', 'step-5',
+  ]
+  for (const provider of ['workbuddy-global', 'WorkBuddy Global']) {
+    const wbState = {
+      status: 'ready',
+      value: { chain: [{ provider, model: 'deepseek-v4.1-flash' }] },
+      revision: 13,
+      writable: true,
+    }
+    const wbCtx = fakeContext({ withForms: true, snapshot: wbState })
+    plugin.apply(wbCtx)
+    const wbEntry = wbCtx.slots.registrations.find((candidate) => candidate.spec.name === 'settings.section')
+    const wbPage = render(fakeReact.createElement(wbEntry.component, wbEntry.spec.inject()))
+    const values = nodesWithTag(wbPage, 'select').flatMap((node) => node.children)
+      .filter((child) => child && child.props?.value)
+      .map((child) => child.props.value)
+    for (const model of workbuddyGlobalModels) {
+      assert.ok(values.includes(model), `WorkBuddy Global model "${model}" must be offered for provider "${provider}"`)
+    }
+    for (const dispose of wbCtx.effects) dispose()
+  }
 
   // The nav glyph is a separate component with its own props contract.
   const icon = render(fakeReact.createElement(icons[0].component, { size: 16, active: true }))
