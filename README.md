@@ -110,6 +110,20 @@ node test/client.mjs        # 设置页在浏览器端的注册与卸载
 
 `client.mjs` 检查浏览器模块注册、设置表单状态、实时模型目录更新、折叠编辑流程和卸载；不依赖真正的 DSH 浏览器实例。
 
+## 发布
+
+**每次发布新版本都必须新建对应的 `v<version>` release tag 并推送到远端，同时创建 GitHub Release**；只改 `package.json` 版本号或只推送 commit 不算完成发布。
+
+推荐用发布脚本一次完成「测试 → 升版本 → 提交 → 打 tag → 推送 → 建 GitHub Release」：
+
+```bash
+node scripts/release.mjs            # 默认 patch 版本 +1
+node scripts/release.mjs 0.3.0      # 指定版本
+node scripts/release.mjs 0.3.0 --notes "本次更新说明"
+```
+
+脚本要求工作区干净、位于 `main`、远端尚无同名 tag，并已安装且登录 `gh` CLI。手工发布时也要按同样顺序执行，并确认 `git ls-remote --tags origin` 与 `gh release view v<version>` 均存在。
+
 ## 安装
 
 ```js

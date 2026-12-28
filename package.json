@@ -16,7 +16,8 @@
     "model-router"
   ],
   "scripts": {
-    "test": "node ./test/integration.mjs && node ./test/client.mjs"
+    "test": "node ./test/integration.mjs && node ./test/client.mjs",
+    "release": "node ./scripts/release.mjs"
   },
   "main": "./lib/index.js",
   "exports": {
