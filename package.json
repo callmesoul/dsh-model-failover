@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-model-failover",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "type": "module",
   "description": "Ordered model failover for DeepSeek Harness with direct Codex account rotation and a settings UI",
